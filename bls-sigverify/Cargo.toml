@@ -31,6 +31,7 @@ agave-math-utils = { workspace = true }
 agave-votor-messages = { workspace = true }
 agave-votor-transport = { workspace = true }
 bitvec = { workspace = true }
+bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }

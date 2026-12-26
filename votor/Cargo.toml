@@ -49,6 +49,11 @@ parking_lot = { workspace = true }
 smallvec = { workspace = true }
 solana-bls-signatures = { workspace = true, features = ["solana-signer-derive"] }
 solana-clock = { workspace = true }
+solana-address = { workspace = true }
+solana-ml-dsa-keypair = { workspace = true }
+solana-sha256-hasher = { workspace = true }
+solana-typed-signature = { workspace = true, features = ["verify"] }
+serde_json = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }

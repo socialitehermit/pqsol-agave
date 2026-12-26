@@ -73,6 +73,7 @@ use {
         certificate::Certificate,
         consensus_message::{Block, VoteMessage},
     },
+    bytes::Bytes,
     crossbeam_channel::{Receiver, Sender},
     parking_lot::RwLock as PlRwLock,
     smallvec::SmallVec,
@@ -160,6 +161,7 @@ pub struct VotorConfig {
     pub own_votes_receiver: Receiver<VoteMessage>,
     pub footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub consensus_metrics_receiver: ConsensusMetricsEventReceiver,
+    pub pq_fragment_receiver: Option<Receiver<(Pubkey, Bytes)>>,
 }
 
 /// Context shared with block creation, replay, gossip, banking stage etc
@@ -217,6 +219,7 @@ impl Votor {
             bank_forks_controller,
             own_votes_receiver,
             footer_certs_receiver,
+            pq_fragment_receiver,
         } = config;
 
         let identity_keypair = cluster_info.keypair();
@@ -272,6 +275,7 @@ impl Votor {
             validator_exit: validator_exit.clone(),
             event_receiver,
             first_shred_receiver,
+            pq_fragment_receiver,
             timer_manager: Arc::clone(&timer_manager),
             shared_context,
             voting_context,

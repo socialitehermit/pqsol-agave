@@ -10,6 +10,7 @@ use {
             VotorEvent, VotorEventReceiver,
         },
         event_handler::stats::EventHandlerStats,
+        pq_finality::PqFinalityGate,
         root_utils::{self, RootContext},
         timer_manager::TimerManager,
         vote_history::{VoteHistory, VoteHistoryError},
@@ -25,7 +26,8 @@ use {
         consensus_message::{Block, BlockId},
         vote::Vote,
     },
-    crossbeam_channel::select_biased,
+    bytes::Bytes,
+    crossbeam_channel::{Receiver, select_biased},
     parking_lot::RwLock,
     solana_clock::Slot,
     solana_ledger::blockstore::FirstShredReceiver,
@@ -64,6 +66,7 @@ pub(crate) struct EventHandlerContext {
 
     pub(crate) event_receiver: VotorEventReceiver,
     pub(crate) first_shred_receiver: FirstShredReceiver,
+    pub(crate) pq_fragment_receiver: Option<Receiver<(Pubkey, Bytes)>>,
     pub(crate) timer_manager: Arc<RwLock<TimerManager>>,
 
     // Contexts
@@ -106,6 +109,8 @@ struct LocalContext {
     /// Reset to `None` when a later finalization is observed, including through identity root
     /// reconciliation.
     pub(crate) standstill_slot: Option<Slot>,
+    pub(crate) pq_finality: PqFinalityGate,
+    pub(crate) last_pq_rebroadcast: Instant,
 }
 
 impl EventHandler {
@@ -128,6 +133,7 @@ impl EventHandler {
             validator_exit,
             event_receiver,
             first_shred_receiver,
+            pq_fragment_receiver,
             timer_manager,
             shared_context: ctx,
             voting_context: mut vctx,
@@ -136,6 +142,8 @@ impl EventHandler {
         {
             // consumers have to observe the shutdown before they observe a closed channel.
             let _exit_on_drop = ExitOnDrop::new(validator_exit);
+            let has_pq_channel = pq_fragment_receiver.is_some();
+            let pq_fragment_rx = pq_fragment_receiver.unwrap_or_else(crossbeam_channel::never);
             let mut local_context = LocalContext {
                 my_pubkey: ctx.cluster_info.keypair().pubkey(),
                 pending_blocks: PendingBlocks::default(),
@@ -143,6 +151,8 @@ impl EventHandler {
                 received_shred: BTreeSet::default(),
                 stats: EventHandlerStats::new(),
                 standstill_slot: None,
+                pq_finality: PqFinalityGate::from_env(has_pq_channel),
+                last_pq_rebroadcast: Instant::now(),
             };
 
             let root_slot = vctx.sharable_banks.root().slot();
@@ -176,10 +186,53 @@ impl EventHandler {
                             None => continue,
                         }
                     },
+                    recv(pq_fragment_rx) -> msg => {
+                        if let Ok((sender, datagram)) = msg {
+                            let root_bank = vctx.sharable_banks.root();
+                            let accepted = local_context.pq_finality.ingest_fragment(
+                                sender,
+                                &datagram,
+                                ctx.cluster_info.my_shred_version(),
+                                &root_bank,
+                            );
+                            if accepted {
+                                Self::check_rootable_blocks_and_bank_hash_mismatches(
+                                    &local_context.my_pubkey,
+                                    &ctx,
+                                    &mut vctx,
+                                    &rctx,
+                                    &mut local_context.pending_blocks,
+                                    &mut local_context.finalized_blocks,
+                                    &mut local_context.received_shred,
+                                    &mut local_context.stats,
+                                    &mut local_context.pq_finality,
+                                );
+                            }
+                        }
+                        continue;
+                    },
                     recv(event_receiver) -> msg => {
                         msg
                     },
-                    default(Duration::from_secs(1))  => continue
+                    default(Duration::from_millis(250)) => {
+                        if !local_context.finalized_blocks.is_empty()
+                            && local_context.pq_finality.is_enabled()
+                            && local_context.last_pq_rebroadcast.elapsed() >= Duration::from_secs(1)
+                        {
+                            local_context.last_pq_rebroadcast = Instant::now();
+                            let root_slot = vctx.sharable_banks.root().slot();
+                            let datagrams = local_context.pq_finality.pending_own_fragments(root_slot);
+                            if !datagrams.is_empty() {
+                                let _ = nonblocking_send(
+                                    &local_context.my_pubkey,
+                                    &vctx.bls_sender,
+                                    BLSOp::PushRawDatagrams { datagrams },
+                                    "bls_sender",
+                                );
+                            }
+                        }
+                        continue;
+                    }
                 };
                 let event = event
                     .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver"))?;
@@ -345,6 +398,7 @@ impl EventHandler {
                     &mut local_context.finalized_blocks,
                     &mut local_context.received_shred,
                     &mut local_context.stats,
+                    &mut local_context.pq_finality,
                 );
                 if let Some(parent_block) =
                     Self::add_missing_parent_ready(block, ctx, vctx, local_context)
@@ -510,6 +564,7 @@ impl EventHandler {
                     &mut local_context.finalized_blocks,
                     &mut local_context.received_shred,
                     &mut local_context.stats,
+                    &mut local_context.pq_finality,
                 );
 
                 if let Some(slot) = local_context.standstill_slot
@@ -975,9 +1030,48 @@ impl EventHandler {
         finalized_blocks: &mut BTreeSet<Block>,
         received_shred: &mut BTreeSet<Slot>,
         stats: &mut EventHandlerStats,
+        pq_finality: &mut PqFinalityGate,
     ) {
         let bank_forks_r = ctx.bank_forks.read().unwrap();
         let old_root = bank_forks_r.root().max(vctx.vote_history.root());
+        let voter_kp = vctx.authorized_voter_keypairs.read().unwrap().first().cloned();
+        let enforce_pq = pq_finality.enforces_root_gate(voter_kp.is_some());
+        let shred_version = ctx.cluster_info.my_shred_version();
+
+        // Sign and broadcast our ML-DSA-44 finality vote for any newly finalized frozen block.
+        if let Some(ref kp) = voter_kp
+            && pq_finality.is_enabled()
+        {
+            for &block in finalized_blocks.iter() {
+                if block.slot <= old_root {
+                    continue;
+                }
+                let Some(bank) = bank_forks_r.get(block.slot) else {
+                    continue;
+                };
+                if !bank.is_frozen() || bank.block_id() != Some(block.block_id) {
+                    continue;
+                }
+                if let Some(datagrams) = pq_finality.sign_and_broadcast_own_vote(
+                    *my_pubkey,
+                    vctx.vote_account_pubkey,
+                    kp,
+                    shred_version,
+                    block.slot,
+                    block.block_id,
+                    bank.hash(),
+                    &bank,
+                ) {
+                    let _ = nonblocking_send(
+                        my_pubkey,
+                        &vctx.bls_sender,
+                        BLSOp::PushRawDatagrams { datagrams },
+                        "bls_sender",
+                    );
+                }
+            }
+        }
+
         let Some((new_root, bank_hash)) = finalized_blocks
             .iter()
             .filter_map(|&block| {
@@ -1004,11 +1098,13 @@ impl EventHandler {
                     );
                 }
 
-                // Check if this block is rootable
+                // Check if this block is rootable (including >= 60% ML-DSA-44 finality quorum!)
                 (block.slot > old_root
                     && vctx.vote_history.voted(block.slot)
                     && bank.is_frozen()
-                    && bank.block_id().is_some_and(|bid| bid == block.block_id))
+                    && bank.block_id().is_some_and(|bid| bid == block.block_id)
+                    && (!enforce_pq
+                        || pq_finality.has_quorum(block.slot, block.block_id, bank.hash(), &bank)))
                 .then_some((block, bank.hash()))
             })
             .max_by_key(|(block, _)| block.slot)
@@ -1016,7 +1112,11 @@ impl EventHandler {
             // No rootable banks
             return;
         };
+        let rooted_bank = bank_forks_r.get(new_root.slot);
         drop(bank_forks_r);
+        if let Some(ref bank) = rooted_bank {
+            pq_finality.on_rooted(new_root.slot, new_root.block_id, bank_hash, shred_version, bank);
+        }
         root_utils::set_root(
             my_pubkey,
             new_root,
@@ -1293,6 +1393,8 @@ mod tests {
             received_shred: BTreeSet::new(),
             stats: EventHandlerStats::default(),
             standstill_slot: None,
+            pq_finality: PqFinalityGate::disabled(),
+            last_pq_rebroadcast: Instant::now(),
         };
 
         EventHandlerTestContext {
@@ -1525,7 +1627,7 @@ mod tests {
                         found |= votes.len() != previous_len;
                         !votes.is_empty()
                     }
-                    BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                    BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } | BLSOp::PushRawDatagrams { .. } => true,
                 });
                 assert!(found, "Did not find expected vote: {expected_message:?}");
             }
@@ -1561,7 +1663,7 @@ mod tests {
                     found |= votes.len() != previous_len;
                     !votes.is_empty()
                 }
-                BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } | BLSOp::PushRawDatagrams { .. } => true,
             });
             assert!(found, "Did not find expected vote: {expected_message:?}");
             // Also check own_vote_receiver
@@ -1929,6 +2031,7 @@ mod tests {
             validator_exit: Arc::default(),
             event_receiver,
             first_shred_receiver,
+            pq_fragment_receiver: None,
             timer_manager,
             shared_context,
             voting_context,

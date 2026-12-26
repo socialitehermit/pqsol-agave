@@ -317,6 +317,7 @@ impl Tvu {
             );
         }
         let votor_ban_sender = endpoint.ban_sender();
+        let (pq_fragment_sender, pq_fragment_receiver) = bounded(4096);
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
             SigVerifierContext {
@@ -335,7 +336,8 @@ impl Tvu {
                 reward_aggregates_sender.clone(),
                 consensus_message_sender,
                 consensus_metrics_sender.clone(),
-            ),
+            )
+            .with_pq_fragment_sender(pq_fragment_sender),
         );
 
         let (fetch_sender, fetch_receiver) = EvictingSender::new_bounded(SHRED_FETCH_CHANNEL_SIZE);
@@ -484,6 +486,7 @@ impl Tvu {
             own_votes_receiver,
             footer_certs_receiver,
             consensus_metrics_receiver,
+            pq_fragment_receiver: Some(pq_fragment_receiver),
         };
         let votor = Votor::new(votor_config);
 

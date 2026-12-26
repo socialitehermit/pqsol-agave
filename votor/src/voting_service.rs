@@ -30,7 +30,7 @@ use {
 /// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
 /// - NotarizeFallback + Notarize + FastFinalize + Finalize certificates
-const NEW_PACKETS_PER_SLOT: usize = 6;
+const NEW_PACKETS_PER_SLOT: usize = 14;
 
 /// The amount of packets we should send per second from the standstill queue
 const STANDSTILL_REFRESH_BATCH_SIZE: usize = 20;
@@ -217,6 +217,7 @@ pub enum BLSOp {
     PushCertificates { certificates: Vec<Arc<Certificate>> },
     RefreshVotes { votes: Vec<Arc<VoteMessage>> },
     RefreshCertificates { certificates: Vec<Arc<Certificate>> },
+    PushRawDatagrams { datagrams: Vec<Bytes> },
 }
 
 #[derive(Debug)]
@@ -486,6 +487,11 @@ impl VotingServiceContext {
                         self.cluster_info.my_shred_version(),
                     );
                     self.standstill_queue.insert(message);
+                }
+            }
+            BLSOp::PushRawDatagrams { datagrams } => {
+                for buf in datagrams {
+                    send_to_egress(&self.egress, EgressMessage::Broadcast(buf));
                 }
             }
         }

@@ -25,6 +25,7 @@ use {
         wire::{VersionedWireConsensusMessage, VotePayloadToSign},
     },
     agave_votor_transport::endpoint::{BanSender, Datagram},
+    bytes::Bytes,
     crossbeam_channel::{Receiver, Sender, TryRecvError, select},
     log::{error, info},
     rayon::{ThreadPool, ThreadPoolBuilder},
@@ -101,6 +102,7 @@ pub struct SigVerifierChannels {
     pub(crate) channel_to_reward: Sender<RewardInput>,
     pub(crate) channel_to_pool: Sender<SigVerifiedBatch>,
     pub(crate) channel_to_metrics: ConsensusMetricsEventSender,
+    pub(crate) pq_fragment_sender: Option<Sender<(Pubkey, Bytes)>>,
 }
 
 impl SigVerifierChannels {
@@ -119,7 +121,13 @@ impl SigVerifierChannels {
             channel_to_reward,
             channel_to_pool,
             channel_to_metrics,
+            pq_fragment_sender: None,
         }
+    }
+
+    pub fn with_pq_fragment_sender(mut self, sender: Sender<(Pubkey, Bytes)>) -> Self {
+        self.pq_fragment_sender = Some(sender);
+        self
     }
 }
 
@@ -343,6 +351,12 @@ impl SigVerifier {
         {
             let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
+            if message.starts_with(b"PQFV") {
+                if let Some(ref tx) = self.channels.pq_fragment_sender {
+                    let _ = tx.try_send((sender_identity_pubkey.0, message.clone()));
+                }
+                continue;
+            }
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
                 message.as_ref(),
                 packet_config(),
