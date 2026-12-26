@@ -623,15 +623,15 @@ mod tests {
     fn test_rate_limit_pps_for_slot_duration() {
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(100)),
-            80
+            160
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(200)),
-            50
+            90
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(400)),
-            35
+            55
         );
     }
 

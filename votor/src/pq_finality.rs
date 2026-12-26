@@ -1,7 +1,7 @@
 //! PQSOL SIMD-0772-style Auxiliary ML-DSA-44 Consensus Finality Layer.
 //!
 //! Keeps Alpenglow's 200ms BLS12-381 voting hot path intact while gating
-//! block rooting (`set_root`) on >= 60% epoch stake verified by real NIST
+//! block rooting (`set_root`) on >= 66.67% epoch stake verified by real NIST
 //! FIPS-204 ML-DSA-44 finality signatures exchanged as 4 tiny (< 1,000 B)
 //! fragments over Votor's existing QUIC datagram transport (`b"PQFV"` magic).
 //!
@@ -16,7 +16,7 @@
 //!   (explicitly via `PQSOL_PQ_VALIDATOR_KEYS` JSON if provided, plus
 //!   per-epoch first-seen pinning) to prevent key-substitution equivocation.
 //! - Blocks cannot be rooted until verified ML-DSA-44 stake meets the
-//!   configured quorum threshold (default 60% = 6,000 bps).
+//!   configured quorum threshold (default 66.67% = 6,667 bps).
 
 use {
     agave_votor_messages::consensus_message::BlockId,
@@ -35,6 +35,7 @@ use {
     std::{
         collections::{BTreeMap, HashMap},
         fs,
+        ops::Bound,
         path::PathBuf,
         sync::Arc,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -54,9 +55,14 @@ pub const PQ_VOTE_WIRE_LEN: usize = 2 + 8 + 32 + 32 + 32 + 32 + 2 + ML_DSA_44_PR
 const FRAG_HEADER_LEN: usize = 14;
 /// 970 B payload + 14 B header = 984 B <= 1,280 B QUIC DATAGRAM_MTU -> 4 fragments per vote.
 const FRAG_PAYLOAD_MAX: usize = 970;
-const MAX_INFLIGHT_ASSEMBLIES: usize = 256;
+const PQ_FRAG_COUNT: u8 = 4;
+const PQ_LAST_FRAG_PAYLOAD_LEN: usize = PQ_VOTE_WIRE_LEN - 3 * FRAG_PAYLOAD_MAX; // 964
+const MAX_INFLIGHT_ASSEMBLIES: usize = 4096;
+const MAX_INFLIGHT_PER_SENDER: usize = 4;
 const ASSEMBLY_TTL: Duration = Duration::from_secs(5);
-const DEFAULT_THRESHOLD_BPS: u64 = 6000; // 60% SIMD-0772 threshold
+const DEFAULT_THRESHOLD_BPS: u64 = 6667; // > 2/3 supermajority for < 1/3 BFT safety
+const MAX_PQ_VOTE_SLOT_WINDOW: u64 = 512;
+const MAX_REBROADCAST_SLOTS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqFinalityVote {
@@ -181,6 +187,7 @@ pub fn fragment_vote(vote_bytes: &[u8], msg_id: u64) -> Vec<Bytes> {
 
 struct PartialAssembly {
     created_at: Instant,
+    seq: u64,
     total: u8,
     received_mask: u16,
     parts: Vec<Option<Vec<u8>>>,
@@ -189,6 +196,7 @@ struct PartialAssembly {
 #[derive(Default)]
 struct FragmentAssembler {
     inflight: HashMap<(Pubkey, u64), PartialAssembly>,
+    next_seq: u64,
 }
 
 impl FragmentAssembler {
@@ -199,12 +207,65 @@ impl FragmentAssembler {
         let msg_id = u64::from_le_bytes(datagram[4..12].try_into().ok()?);
         let idx = datagram[12];
         let total = datagram[13];
-        if total == 0 || total > 8 || idx >= total {
+        // Enforce exact 4-fragment ML-DSA-44 geometry up front.
+        if total != PQ_FRAG_COUNT || idx >= PQ_FRAG_COUNT {
             return None;
         }
         let payload = &datagram[FRAG_HEADER_LEN..];
-        if payload.len() > FRAG_PAYLOAD_MAX {
+        let expected_len = if idx < PQ_FRAG_COUNT - 1 {
+            FRAG_PAYLOAD_MAX
+        } else {
+            PQ_LAST_FRAG_PAYLOAD_LEN
+        };
+        if payload.len() != expected_len {
             return None;
+        }
+
+        let key = (sender, msg_id);
+        // Always allow completing fragments for already-inflight assemblies before capacity checks.
+        if let Some(entry) = self.inflight.get_mut(&key) {
+            if entry.total != total {
+                self.inflight.remove(&key);
+                return None;
+            }
+            let bit = 1u16 << idx;
+            if (entry.received_mask & bit) == 0 {
+                entry.parts[idx as usize] = Some(payload.to_vec());
+                entry.received_mask |= bit;
+            }
+            let full_mask = (1u16 << total) - 1;
+            if entry.received_mask == full_mask {
+                let done = self.inflight.remove(&key)?;
+                let mut out = Vec::with_capacity(PQ_VOTE_WIRE_LEN);
+                for part in done.parts {
+                    out.extend_from_slice(&part?);
+                }
+                return Some(out);
+            }
+            return None;
+        }
+
+        // Enforce strict per-sender cap: evict the oldest assembly for this sender.
+        loop {
+            let mut count = 0usize;
+            let mut oldest: Option<((Pubkey, u64), (Instant, u64))> = None;
+            for (&k, v) in &self.inflight {
+                if k.0 == sender {
+                    count += 1;
+                    let order = (v.created_at, v.seq);
+                    if oldest.is_none_or(|(_, best)| order < best) {
+                        oldest = Some((k, order));
+                    }
+                }
+            }
+            if count < MAX_INFLIGHT_PER_SENDER {
+                break;
+            }
+            if let Some((evict_key, _)) = oldest {
+                self.inflight.remove(&evict_key);
+            } else {
+                break;
+            }
         }
 
         let now = Instant::now();
@@ -216,33 +277,21 @@ impl FragmentAssembler {
             }
         }
 
-        let key = (sender, msg_id);
-        let entry = self.inflight.entry(key).or_insert_with(|| PartialAssembly {
-            created_at: now,
-            total,
-            received_mask: 0,
-            parts: vec![None; total as usize],
-        });
-        if entry.total != total {
-            self.inflight.remove(&key);
-            return None;
-        }
-        let bit = 1u16 << idx;
-        if (entry.received_mask & bit) == 0 {
-            entry.parts[idx as usize] = Some(payload.to_vec());
-            entry.received_mask |= bit;
-        }
-        let full_mask = (1u16 << total) - 1;
-        if entry.received_mask == full_mask {
-            let done = self.inflight.remove(&key)?;
-            let mut out = Vec::with_capacity(PQ_VOTE_WIRE_LEN);
-            for part in done.parts {
-                out.extend_from_slice(&part?);
-            }
-            Some(out)
-        } else {
-            None
-        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut parts = vec![None; total as usize];
+        parts[idx as usize] = Some(payload.to_vec());
+        self.inflight.insert(
+            key,
+            PartialAssembly {
+                created_at: now,
+                seq,
+                total,
+                received_mask: 1u16 << idx,
+                parts,
+            },
+        );
+        None
     }
 }
 
@@ -255,7 +304,7 @@ struct VerifiedSignerRecord {
 }
 
 /// Manages local ML-DSA-44 consensus signing, peer vote reassembly/verification,
-/// >= 60% stake quorum gating before `set_root`, and atomic certificate export.
+/// >= 66.67% stake quorum gating before `set_root`, and atomic certificate export.
 pub struct PqFinalityGate {
     enabled: bool,
     strict_non_voting: bool,
@@ -268,13 +317,23 @@ pub struct PqFinalityGate {
     assembler: FragmentAssembler,
     /// Verified ML-DSA-44 votes indexed by `(slot, block_id, bank_hash)` -> `(vote_account -> record)`.
     verified_by_block: BTreeMap<(Slot, BlockId, Hash), HashMap<Pubkey, VerifiedSignerRecord>>,
-    /// Tracks blocks we already signed & broadcast to avoid duplicate signing.
-    own_signed_blocks: BTreeMap<(Slot, BlockId), Vec<Bytes>>,
+    /// Tracks first verified `(block_id, bank_hash)` per `(slot, vote_account)` to reject equivocation.
+    voted_in_slot: BTreeMap<Slot, HashMap<Pubkey, (BlockId, Hash)>>,
+    /// Tracks slots we already signed & broadcast to guarantee at most one block signed per slot.
+    own_signed_blocks: BTreeMap<Slot, (BlockId, Hash, Vec<Bytes>)>,
     next_msg_id: u64,
     verified_votes_total: u64,
     rejected_votes_total: u64,
     last_cert_write: Instant,
     last_hold_warn: Instant,
+}
+
+fn initial_msg_id() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        .max(1)
 }
 
 impl PqFinalityGate {
@@ -290,8 +349,9 @@ impl PqFinalityGate {
             epoch_pins: HashMap::new(),
             assembler: FragmentAssembler::default(),
             verified_by_block: BTreeMap::new(),
+            voted_in_slot: BTreeMap::new(),
             own_signed_blocks: BTreeMap::new(),
-            next_msg_id: 1,
+            next_msg_id: initial_msg_id(),
             verified_votes_total: 0,
             rejected_votes_total: 0,
             last_cert_write: Instant::now() - Duration::from_secs(60),
@@ -324,25 +384,33 @@ impl PqFinalityGate {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .and_then(|path| match load_ml_dsa_seed_file(&path) {
+            .map(|path| match load_ml_dsa_seed_file(&path) {
                 Ok(kp) => {
                     info!(
                         "PQSOL PQ finality: loaded ML-DSA-44 consensus keypair {} from {}",
                         Pubkey::new_from_array(kp.address().to_bytes()),
                         path
                     );
-                    Some(Arc::new(kp))
+                    Arc::new(kp)
                 }
                 Err(err) => {
-                    error!("PQSOL PQ finality: failed to load keypair {path}: {err}");
-                    None
+                    panic!(
+                        "PQSOL PQ finality: fatal error loading PQSOL_PQ_CONSENSUS_KEYPAIR={path}: {err}"
+                    );
                 }
             });
         let configured_pins = std::env::var("PQSOL_PQ_VALIDATOR_KEYS")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .and_then(|path| load_validator_key_pins(&path).ok())
+            .map(|path| match load_validator_key_pins(&path) {
+                Ok(pins) => pins,
+                Err(err) => {
+                    panic!(
+                        "PQSOL PQ finality: fatal error loading PQSOL_PQ_VALIDATOR_KEYS={path}: {err}"
+                    );
+                }
+            })
             .unwrap_or_default();
 
         info!(
@@ -363,8 +431,9 @@ impl PqFinalityGate {
             epoch_pins: HashMap::new(),
             assembler: FragmentAssembler::default(),
             verified_by_block: BTreeMap::new(),
+            voted_in_slot: BTreeMap::new(),
             own_signed_blocks: BTreeMap::new(),
-            next_msg_id: 1,
+            next_msg_id: initial_msg_id(),
             verified_votes_total: 0,
             rejected_votes_total: 0,
             last_cert_write: Instant::now() - Duration::from_secs(60),
@@ -418,8 +487,14 @@ impl PqFinalityGate {
         if !self.enabled {
             return None;
         }
-        let key = (slot, block_id);
-        if self.own_signed_blocks.contains_key(&key) {
+        if let Some((prev_block_id, prev_bank_hash, _)) = self.own_signed_blocks.get(&slot) {
+            if *prev_block_id != block_id || *prev_bank_hash != bank_hash {
+                warn!(
+                    "PQSOL PQ finality: refusing to equivocate for slot {slot} \
+                     (already signed block_id={prev_block_id} bank_hash={prev_bank_hash}, \
+                     refusing block_id={block_id} bank_hash={bank_hash})"
+                );
+            }
             return None;
         }
         let kp = self.get_or_derive_keypair(voter_keypair);
@@ -449,20 +524,36 @@ impl PqFinalityGate {
         };
         let wire = vote.to_bytes();
         let msg_id = self.next_msg_id;
-        self.next_msg_id = self.next_msg_id.wrapping_add(1);
+        self.next_msg_id = self.next_msg_id.wrapping_add(1).max(1);
         let fragments = fragment_vote(&wire, msg_id);
 
         // Verify and ingest our own ML-DSA-44 vote through the exact same path as peer votes.
-        self.ingest_verified_vote(my_identity, true, vote, shred_version, bank);
-        self.own_signed_blocks.insert(key, fragments.clone());
+        // Pass slot.saturating_sub(1) as root_slot because `bank` here is the target finalized bank.
+        let accepted = self.ingest_verified_vote(
+            my_identity,
+            true,
+            vote,
+            shred_version,
+            slot.saturating_sub(1),
+            bank,
+        );
+        if !accepted {
+            return None;
+        }
+        self.own_signed_blocks
+            .insert(slot, (block_id, bank_hash, fragments.clone()));
         Some(fragments)
     }
 
-    /// Returns cached fragments for unrooted own-signed blocks (for standstill refresh).
+    /// Returns cached fragments for unrooted own-signed blocks (highest-slot-first, capped at 4 slots / 16 datagrams).
     pub fn pending_own_fragments(&self, min_slot_exclusive: Slot) -> Vec<Bytes> {
-        let mut out = Vec::new();
-        for (&(slot, _), frags) in self.own_signed_blocks.range((min_slot_exclusive + 1, BlockId::default())..) {
-            let _ = slot;
+        let mut out = Vec::with_capacity(MAX_REBROADCAST_SLOTS * PQ_FRAG_COUNT as usize);
+        for (_, (_, _, frags)) in self
+            .own_signed_blocks
+            .range((Bound::Excluded(min_slot_exclusive), Bound::Unbounded))
+            .rev()
+            .take(MAX_REBROADCAST_SLOTS)
+        {
             out.extend(frags.iter().cloned());
         }
         out
@@ -488,7 +579,7 @@ impl PqFinalityGate {
             warn!("PQSOL PQ finality: rejected malformed vote wire bytes from {sender}");
             return false;
         };
-        self.ingest_verified_vote(sender, false, vote, expected_shred_version, bank)
+        self.ingest_verified_vote(sender, false, vote, expected_shred_version, bank.slot(), bank)
     }
 
     fn ingest_verified_vote(
@@ -497,9 +588,16 @@ impl PqFinalityGate {
         is_self: bool,
         vote: PqFinalityVote,
         expected_shred_version: u16,
+        root_slot: Slot,
         bank: &Bank,
     ) -> bool {
         if vote.shred_version != expected_shred_version {
+            self.rejected_votes_total = self.rejected_votes_total.saturating_add(1);
+            return false;
+        }
+        if (root_slot > 0 && vote.slot <= root_slot)
+            || vote.slot > root_slot.saturating_add(MAX_PQ_VOTE_SLOT_WINDOW)
+        {
             self.rejected_votes_total = self.rejected_votes_total.saturating_add(1);
             return false;
         }
@@ -553,6 +651,36 @@ impl PqFinalityGate {
             );
             return false;
         }
+        // Reject equivocating votes for the same (slot, vote_account) and skip duplicates before crypto verify.
+        if let Some(&(prev_block_id, prev_bank_hash)) = self
+            .voted_in_slot
+            .get(&vote.slot)
+            .and_then(|m| m.get(&vote.vote_account))
+        {
+            if prev_block_id != vote.block_id || prev_bank_hash != vote.bank_hash {
+                self.rejected_votes_total = self.rejected_votes_total.saturating_add(1);
+                warn!(
+                    "PQSOL PQ finality: REJECTED EQUIVOCATING ML-DSA-44 vote for slot {} from {} \
+                     (vote_account={}, existing=({}, {}), got=({}, {}))",
+                    vote.slot,
+                    sender_identity,
+                    vote.vote_account,
+                    prev_block_id,
+                    prev_bank_hash,
+                    vote.block_id,
+                    vote.bank_hash
+                );
+            }
+            return false;
+        }
+        let block_key = (vote.slot, vote.block_id, vote.bank_hash);
+        if self
+            .verified_by_block
+            .get(&block_key)
+            .is_some_and(|m| m.contains_key(&vote.vote_account))
+        {
+            return false;
+        }
         // Full NIST FIPS-204 ML-DSA-44 cryptographic verification.
         if !vote.verify_crypto() {
             self.rejected_votes_total = self.rejected_votes_total.saturating_add(1);
@@ -566,8 +694,11 @@ impl PqFinalityGate {
         self.epoch_pins
             .entry((epoch, vote.vote_account))
             .or_insert(vote.ml_dsa_address);
+        self.voted_in_slot
+            .entry(vote.slot)
+            .or_default()
+            .insert(vote.vote_account, (vote.block_id, vote.bank_hash));
 
-        let block_key = (vote.slot, vote.block_id, vote.bank_hash);
         let signers = self.verified_by_block.entry(block_key).or_default();
         let inserted = signers
             .insert(
@@ -692,11 +823,14 @@ impl PqFinalityGate {
             }
         }
 
-        // Prune state older than rooted_slot.
+        // Prune state older than rooted_slot and previous epochs.
+        let current_epoch = bank.epoch_schedule().get_epoch(rooted_slot);
         self.verified_by_block
             .retain(|(slot, _, _), _| *slot > rooted_slot);
         self.own_signed_blocks
-            .retain(|(slot, _), _| *slot > rooted_slot);
+            .retain(|slot, _| *slot > rooted_slot);
+        self.voted_in_slot.retain(|&s, _| s > rooted_slot);
+        self.epoch_pins.retain(|&(ep, _), _| ep >= current_epoch);
     }
 }
 
@@ -835,10 +969,269 @@ mod tests {
     }
 
     #[test]
-    fn quorum_threshold_60pct_exact() {
+    fn quorum_threshold_6667bps_and_60pct_exact() {
         assert!(!meets_quorum(0, 0, 6000));
         assert!(!meets_quorum(599, 1000, 6000));
         assert!(meets_quorum(600, 1000, 6000));
         assert!(meets_quorum(1000, 1000, 6000));
+        assert!(!meets_quorum(666, 1000, DEFAULT_THRESHOLD_BPS));
+        assert!(meets_quorum(667, 1000, DEFAULT_THRESHOLD_BPS));
+        assert!(!meets_quorum(2, 3, DEFAULT_THRESHOLD_BPS));
+        assert!(meets_quorum(2001, 3000, DEFAULT_THRESHOLD_BPS));
+        assert_eq!(DEFAULT_THRESHOLD_BPS, 6667);
+    }
+
+    fn make_test_bank_and_validators() -> (
+        Bank,
+        Vec<solana_runtime::genesis_utils::ValidatorVoteKeypairs>,
+    ) {
+        use solana_runtime::genesis_utils::{
+            ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
+        };
+        let validators = vec![
+            ValidatorVoteKeypairs::new_rand(),
+            ValidatorVoteKeypairs::new_rand(),
+        ];
+        let genesis =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validators, vec![100, 100]);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        (bank, validators)
+    }
+
+    fn make_enabled_gate() -> PqFinalityGate {
+        let mut gate = PqFinalityGate::disabled();
+        gate.enabled = true;
+        gate
+    }
+
+    fn sign_vote_for(
+        kp: &MlDsa44Keypair,
+        vote_account: Pubkey,
+        shred_version: u16,
+        slot: Slot,
+        block_id: BlockId,
+        bank_hash: Hash,
+    ) -> PqFinalityVote {
+        let ml_dsa_address = Pubkey::new_from_array(kp.address().to_bytes());
+        let msg = build_finality_message(shred_version, slot, block_id, bank_hash);
+        let sig = kp.try_sign(&msg).unwrap();
+        let mut typed_sig = Vec::with_capacity(ML_DSA_44_PREFIXED_SIG_LEN);
+        typed_sig.push(SignatureScheme::MlDsa44 as u8);
+        typed_sig.push(kp.bump());
+        typed_sig.extend_from_slice(kp.public_key());
+        typed_sig.extend_from_slice(&sig);
+        PqFinalityVote {
+            shred_version,
+            slot,
+            vote_account,
+            ml_dsa_address,
+            block_id,
+            bank_hash,
+            typed_sig,
+        }
+    }
+
+    #[test]
+    fn c01_inflight_completion_not_blocked_and_per_sender_eviction() {
+        let mut asm = FragmentAssembler::default();
+        let honest_sender = Pubkey::new_unique();
+        let honest_vote = make_signed_vote([11u8; 32], 5209, 10);
+        let honest_frags = fragment_vote(&honest_vote.to_bytes(), 777);
+
+        // Enforce exact 4-fragment geometry up front.
+        let mut bad_total = honest_frags[0].to_vec();
+        bad_total[13] = 5;
+        assert!(asm.push(honest_sender, &bad_total).is_none());
+        let mut bad_idx = honest_frags[0].to_vec();
+        bad_idx[12] = 4;
+        assert!(asm.push(honest_sender, &bad_idx).is_none());
+        let mut short_frag0 = honest_frags[0].to_vec();
+        short_frag0.pop();
+        assert!(asm.push(honest_sender, &short_frag0).is_none());
+        let mut wrong_frag3 = honest_frags[3].to_vec();
+        wrong_frag3.push(0);
+        assert!(asm.push(honest_sender, &wrong_frag3).is_none());
+        assert!(asm.inflight.is_empty());
+
+        // Start honest inflight vote with frags 0..2.
+        assert!(asm.push(honest_sender, &honest_frags[0]).is_none());
+        assert!(asm.push(honest_sender, &honest_frags[1]).is_none());
+        assert!(asm.push(honest_sender, &honest_frags[2]).is_none());
+
+        // Flood with 260 distinct spammers (above old 256 cap) and even hit global 4096 cap.
+        for i in 0..MAX_INFLIGHT_ASSEMBLIES {
+            let spammer = Pubkey::new_unique();
+            let mut pkt = honest_frags[0].to_vec();
+            pkt[4..12].copy_from_slice(&(10_000u64 + i as u64).to_le_bytes());
+            assert!(asm.push(spammer, &pkt).is_none());
+        }
+        assert_eq!(asm.inflight.len(), MAX_INFLIGHT_ASSEMBLIES);
+
+        // Honest completing fragment (idx=3) MUST still succeed even when table is full!
+        let rebuilt = asm
+            .push(honest_sender, &honest_frags[3])
+            .expect("completing fragment must bypass capacity check");
+        assert_eq!(PqFinalityVote::from_bytes(&rebuilt).unwrap(), honest_vote);
+
+        // Per-sender cap (MAX_INFLIGHT_PER_SENDER = 4) must evict oldest msg_id for that sender.
+        let mut asm2 = FragmentAssembler::default();
+        let spammer = Pubkey::new_unique();
+        for msg_id in 1..=5u64 {
+            let frags = fragment_vote(&honest_vote.to_bytes(), msg_id);
+            assert!(asm2.push(spammer, &frags[0]).is_none());
+        }
+        assert!(!asm2.inflight.contains_key(&(spammer, 1)));
+        for msg_id in 2..=5u64 {
+            assert!(asm2.inflight.contains_key(&(spammer, msg_id)));
+        }
+    }
+
+    #[test]
+    fn c07_equivocation_rejected_and_own_signed_blocks_single_per_slot() {
+        use solana_signer::Signer;
+        let (bank, validators) = make_test_bank_and_validators();
+        let node_id = validators[0].node_keypair.pubkey();
+        let vote_account = validators[0].vote_keypair.pubkey();
+        let voter_kp = &validators[0].node_keypair;
+        let shred_version = 5209;
+        let mut gate = make_enabled_gate();
+
+        let kp = MlDsa44Keypair::from_seed(&[21u8; 32]);
+        let block_a = BlockId::from(Hash::new_unique());
+        let hash_a = Hash::new_unique();
+        let block_b = BlockId::from(Hash::new_unique());
+        let hash_b = Hash::new_unique();
+
+        // First remote vote for slot 10 succeeds.
+        let vote_a = sign_vote_for(&kp, vote_account, shred_version, 10, block_a, hash_a);
+        assert!(gate.ingest_verified_vote(node_id, false, vote_a, shred_version, 0, &bank));
+        assert_eq!(gate.verified_votes_total, 1);
+        assert_eq!(gate.rejected_votes_total, 0);
+
+        // Equivocating second vote for slot 10 with different block_id/bank_hash is rejected.
+        let vote_b = sign_vote_for(&kp, vote_account, shred_version, 10, block_b, hash_b);
+        assert!(!gate.ingest_verified_vote(node_id, false, vote_b, shred_version, 0, &bank));
+        assert_eq!(gate.verified_votes_total, 1);
+        assert_eq!(gate.rejected_votes_total, 1);
+
+        // Own validator refuses to sign a second block for the same slot.
+        let mut own_gate = make_enabled_gate();
+        let first = own_gate.sign_and_broadcast_own_vote(
+            node_id,
+            vote_account,
+            voter_kp,
+            shred_version,
+            12,
+            block_a,
+            hash_a,
+            &bank,
+        );
+        assert!(first.is_some());
+        let second = own_gate.sign_and_broadcast_own_vote(
+            node_id,
+            vote_account,
+            voter_kp,
+            shred_version,
+            12,
+            block_b,
+            hash_b,
+            &bank,
+        );
+        assert!(second.is_none());
+        assert_eq!(own_gate.own_signed_blocks.len(), 1);
+        assert_eq!(own_gate.own_signed_blocks.get(&12).unwrap().0, block_a);
+    }
+
+    #[test]
+    fn c09_c10_slot_window_dedupe_pruning_and_rebroadcast_cap() {
+        use solana_signer::Signer;
+        let (bank, validators) = make_test_bank_and_validators();
+        let node_id = validators[0].node_keypair.pubkey();
+        let vote_account = validators[0].vote_keypair.pubkey();
+        let voter_kp = &validators[0].node_keypair;
+        let shred_version = 5209;
+        let mut gate = make_enabled_gate();
+
+        let kp = MlDsa44Keypair::from_seed(&[31u8; 32]);
+        let block_id = BlockId::from(Hash::new_unique());
+        let bank_hash = Hash::new_unique();
+
+        // Out-of-window future slot is rejected before crypto verify.
+        let mut future_vote = sign_vote_for(
+            &kp,
+            vote_account,
+            shred_version,
+            MAX_PQ_VOTE_SLOT_WINDOW + 1,
+            block_id,
+            bank_hash,
+        );
+        future_vote.typed_sig[2000] ^= 0xff;
+        assert!(!gate.ingest_verified_vote(node_id, false, future_vote, shred_version, 0, &bank));
+        assert_eq!(gate.rejected_votes_total, 1);
+
+        // Slot <= root_slot (when root_slot > 0) is rejected before crypto verify.
+        let old_vote = sign_vote_for(&kp, vote_account, shred_version, 5, block_id, bank_hash);
+        assert!(!gate.ingest_verified_vote(node_id, false, old_vote, shred_version, 5, &bank));
+        assert_eq!(gate.rejected_votes_total, 2);
+
+        // Valid vote accepted once; duplicate ignored cleanly (no crypto verify, no reject bump).
+        let valid_vote = sign_vote_for(&kp, vote_account, shred_version, 20, block_id, bank_hash);
+        assert!(gate.ingest_verified_vote(
+            node_id,
+            false,
+            valid_vote.clone(),
+            shred_version,
+            5,
+            &bank
+        ));
+        assert_eq!(gate.verified_votes_total, 1);
+        assert_eq!(gate.rejected_votes_total, 2);
+
+        let mut dup_corrupt_sig = valid_vote;
+        dup_corrupt_sig.typed_sig[2000] ^= 0xff;
+        assert!(!gate.ingest_verified_vote(
+            node_id,
+            false,
+            dup_corrupt_sig,
+            shred_version,
+            5,
+            &bank
+        ));
+        assert_eq!(gate.verified_votes_total, 1);
+        assert_eq!(gate.rejected_votes_total, 2);
+
+        // Rebroadcast cap: highest-slot-first, max 4 slots (16 datagrams).
+        let mut rb_gate = make_enabled_gate();
+        for slot in 10..=15u64 {
+            assert!(
+                rb_gate
+                    .sign_and_broadcast_own_vote(
+                        node_id,
+                        vote_account,
+                        voter_kp,
+                        shred_version,
+                        slot,
+                        BlockId::from(Hash::new_unique()),
+                        Hash::new_unique(),
+                        &bank,
+                    )
+                    .is_some()
+            );
+        }
+        let rb = rb_gate.pending_own_fragments(9);
+        assert_eq!(rb.len(), 16);
+        let first_msg_id = u64::from_le_bytes(rb[0][4..12].try_into().unwrap());
+        let last_slot_msg_id =
+            u64::from_le_bytes(rb_gate.own_signed_blocks.get(&15).unwrap().2[0][4..12].try_into().unwrap());
+        assert_eq!(first_msg_id, last_slot_msg_id);
+
+        // on_rooted prunes voted_in_slot and epoch_pins from older epochs.
+        rb_gate.epoch_pins.insert((0, vote_account), Pubkey::new_unique());
+        let next_epoch = 1;
+        let next_epoch_first_slot = bank.epoch_schedule().get_first_slot_in_epoch(next_epoch);
+        rb_gate.on_rooted(next_epoch_first_slot, block_id, bank_hash, shred_version, &bank);
+        assert!(rb_gate.voted_in_slot.is_empty());
+        assert!(rb_gate.epoch_pins.is_empty());
+        assert!(rb_gate.own_signed_blocks.is_empty());
     }
 }

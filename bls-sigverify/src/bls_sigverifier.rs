@@ -352,7 +352,12 @@ impl SigVerifier {
             let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
             if message.starts_with(b"PQFV") {
-                if let Some(ref tx) = self.channels.pq_fragment_sender {
+                if message.len() >= 14
+                    && message.len() <= 984
+                    && message[13] == 4
+                    && message[12] < 4
+                    && let Some(ref tx) = self.channels.pq_fragment_sender
+                {
                     let _ = tx.try_send((sender_identity_pubkey.0, message.clone()));
                 }
                 continue;

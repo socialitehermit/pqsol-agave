@@ -175,6 +175,22 @@ impl EventHandler {
             Self::send_vote_history_to_consensus_pool(&local_context.my_pubkey, &mut vctx)?;
 
             while !exit.load(Ordering::Relaxed) {
+                if !local_context.finalized_blocks.is_empty()
+                    && local_context.pq_finality.is_enabled()
+                    && local_context.last_pq_rebroadcast.elapsed() >= Duration::from_secs(1)
+                {
+                    local_context.last_pq_rebroadcast = Instant::now();
+                    let root_slot = vctx.sharable_banks.root().slot();
+                    let datagrams = local_context.pq_finality.pending_own_fragments(root_slot);
+                    if !datagrams.is_empty() {
+                        let _ = nonblocking_send(
+                            &local_context.my_pubkey,
+                            &vctx.bls_sender,
+                            BLSOp::PushRawDatagrams { datagrams },
+                            "bls_sender",
+                        );
+                    }
+                }
                 let mut receive_event_time = Measure::start("receive_event");
                 let event = select_biased! {
                     recv(first_shred_receiver) -> msg => {
@@ -185,6 +201,9 @@ impl EventHandler {
                             Some(event) => Ok(event),
                             None => continue,
                         }
+                    },
+                    recv(event_receiver) -> msg => {
+                        msg
                     },
                     recv(pq_fragment_rx) -> msg => {
                         if let Ok((sender, datagram)) = msg {
@@ -211,26 +230,7 @@ impl EventHandler {
                         }
                         continue;
                     },
-                    recv(event_receiver) -> msg => {
-                        msg
-                    },
                     default(Duration::from_millis(250)) => {
-                        if !local_context.finalized_blocks.is_empty()
-                            && local_context.pq_finality.is_enabled()
-                            && local_context.last_pq_rebroadcast.elapsed() >= Duration::from_secs(1)
-                        {
-                            local_context.last_pq_rebroadcast = Instant::now();
-                            let root_slot = vctx.sharable_banks.root().slot();
-                            let datagrams = local_context.pq_finality.pending_own_fragments(root_slot);
-                            if !datagrams.is_empty() {
-                                let _ = nonblocking_send(
-                                    &local_context.my_pubkey,
-                                    &vctx.bls_sender,
-                                    BLSOp::PushRawDatagrams { datagrams },
-                                    "bls_sender",
-                                );
-                            }
-                        }
                         continue;
                     }
                 };
@@ -1033,17 +1033,58 @@ impl EventHandler {
         pq_finality: &mut PqFinalityGate,
     ) {
         let bank_forks_r = ctx.bank_forks.read().unwrap();
+        let root_bank = bank_forks_r.root_bank();
         let old_root = bank_forks_r.root().max(vctx.vote_history.root());
         let voter_kp = vctx.authorized_voter_keypairs.read().unwrap().first().cloned();
-        let enforce_pq = pq_finality.enforces_root_gate(voter_kp.is_some());
+        let my_has_active_stake = {
+            let epoch = root_bank.epoch();
+            root_bank.epoch_stakes(epoch).is_some_and(|epoch_stakes| {
+                epoch_stakes.vote_account_stake(&vctx.vote_account_pubkey) > 0
+                    && epoch_stakes
+                        .node_id_to_vote_accounts()
+                        .get(my_pubkey)
+                        .is_some_and(|node_votes| {
+                            node_votes.vote_accounts.contains(&vctx.vote_account_pubkey)
+                        })
+            })
+        };
+        let enforce_pq = pq_finality.enforces_root_gate(voter_kp.is_some() && my_has_active_stake);
         let shred_version = ctx.cluster_info.my_shred_version();
 
-        // Sign and broadcast our ML-DSA-44 finality vote for any newly finalized frozen block.
+        // Check for bank hash mismatches BEFORE signing or rooting any finalized block.
+        for &block in finalized_blocks.iter() {
+            let Some(bank) = bank_forks_r.get(block.slot) else {
+                continue;
+            };
+            if bank.is_frozen()
+                && bank.block_id() == Some(block.block_id)
+                && let Some(expected_hash) = bank.expected_bank_hash()
+                && expected_hash != bank.hash()
+            {
+                if let Err(err) = bank_hash_details::write_bank_hash_details_file(&bank) {
+                    error!("Unable to write bank hash details file: {err}");
+                }
+                panic!(
+                    "{my_pubkey}: Block {block:?} has been finalized, however we have a bank \
+                     hash mismatch. The cluster bank hash is {expected_hash} however we \
+                     computed {}. At this point we will be unable to recover. Ensure that you \
+                     are running a supported Agave version for this cluster. If this is not \
+                     operator error,please save a copy of your ledger to share on discord and \
+                     restart from a snapshot > {}.",
+                    bank.hash(),
+                    block.slot
+                );
+            }
+        }
+
+        // Sign and broadcast our ML-DSA-44 finality vote for any newly finalized frozen block
+        // that we actually voted for and have active stake for.
         if let Some(ref kp) = voter_kp
+            && my_has_active_stake
             && pq_finality.is_enabled()
         {
             for &block in finalized_blocks.iter() {
-                if block.slot <= old_root {
+                if block.slot <= old_root || !vctx.vote_history.voted(block.slot) {
                     continue;
                 }
                 let Some(bank) = bank_forks_r.get(block.slot) else {
@@ -1077,28 +1118,7 @@ impl EventHandler {
             .filter_map(|&block| {
                 let bank = bank_forks_r.get(block.slot)?;
 
-                // Check for bank hash mismatch
-                if bank.is_frozen()
-                    && bank.block_id() == Some(block.block_id)
-                    && let Some(expected_hash) = bank.expected_bank_hash()
-                    && expected_hash != bank.hash()
-                {
-                    if let Err(err) = bank_hash_details::write_bank_hash_details_file(&bank) {
-                        error!("Unable to write bank hash details file: {err}");
-                    }
-                    panic!(
-                        "{my_pubkey}: Block {block:?} has been finalized, however we have a bank \
-                         hash mismatch. The cluster bank hash is {expected_hash} however we \
-                         computed {}. At this point we will be unable to recover. Ensure that you \
-                         are running a supported Agave version for this cluster. If this is not \
-                         operator error,please save a copy of your ledger to share on discord and \
-                         restart from a snapshot > {}.",
-                        bank.hash(),
-                        block.slot
-                    );
-                }
-
-                // Check if this block is rootable (including >= 60% ML-DSA-44 finality quorum!)
+                // Check if this block is rootable (including >= 66.67% ML-DSA-44 finality quorum!)
                 (block.slot > old_root
                     && vctx.vote_history.voted(block.slot)
                     && bank.is_frozen()
